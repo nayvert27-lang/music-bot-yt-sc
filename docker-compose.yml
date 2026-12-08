@@ -1,0 +1,75 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: musicbot
+      POSTGRES_PASSWORD: musicbot
+      POSTGRES_DB: musicbot
+    ports:
+      - "127.0.0.1:5432:5432"
+    restart: unless-stopped
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U musicbot -d musicbot"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "127.0.0.1:6379:6379"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  migrate:
+    image: migrate/migrate:v4.17.0
+    # Одноразовая задача: "unless-stopped" перезапускала бы её бесконечно после успешного завершения.
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./migrations:/migrations
+    command: [
+      "-path", "/migrations",
+      "-database", "postgres://musicbot:musicbot@postgres:5432/musicbot?sslmode=disable",
+      "up"
+    ]
+
+  # Внутренний медиа-воркер (распознавание Shazam + разбор Яндекс.Музыки).
+  # Порты не публикуются: бот обращается к нему по http://python-worker:8000.
+  python-worker:
+    build: ./python-worker
+    environment:
+      LOG_LEVEL: info
+      MAX_CONCURRENCY: "2"
+    restart: unless-stopped
+
+  bot:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      python-worker:
+        condition: service_started   # бот продолжает работать с урезанными функциями, если воркер недоступен
+    env_file:
+      - .env
+    environment:
+      POSTGRES_DSN: postgres://musicbot:musicbot@postgres:5432/musicbot?sslmode=disable
+      REDIS_ADDR: redis:6379
+      TEMP_DIR: /tmp/music_bot
+      MEDIA_WORKER_URL: http://python-worker:8000
+    restart: unless-stopped
+
+volumes:
+  pgdata:
